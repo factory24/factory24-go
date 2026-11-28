@@ -2,7 +2,9 @@ package idempotency
 
 import (
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -50,5 +52,36 @@ func TestEventKeyStable(t *testing.T) {
 	a := EventKey("t", "x", 1, []byte(`{"a":1}`))
 	if a != EventKey("t", "x", 1, []byte(`{"a":1}`)) || a == EventKey("t", "x", 2, []byte(`{"a":1}`)) {
 		t.Fatal("key not stable or not distinct")
+	}
+}
+
+func TestOnceLeavesHalfThePoolFree(t *testing.T) {
+	db := newDB(t)
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(4)
+	var mu sync.Mutex
+	inside, peak := 0, 0
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			release := acquire(db)
+			mu.Lock()
+			inside++
+			if inside > peak {
+				peak = inside
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			mu.Lock()
+			inside--
+			mu.Unlock()
+			release()
+		}(i)
+	}
+	wg.Wait()
+	if peak > 2 {
+		t.Fatalf("%d Once transactions held at once with a pool of 4", peak)
 	}
 }

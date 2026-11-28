@@ -2,8 +2,10 @@ package idempotency
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -26,8 +28,11 @@ func Claim(db *gorm.DB, key, business string) (bool, error) {
 }
 
 // Once runs fn in a transaction only for the first delivery of key. A replay is a no-op, and a failed fn
-// rolls the claim back so the redelivery runs again.
+// rolls the claim back so the redelivery runs again. At most half the pool is held by Once transactions,
+// so a handler that queries through its own *gorm.DB instead of tx still finds a free connection.
 func Once(db *gorm.DB, key, business string, fn func(tx *gorm.DB) error) error {
+	release := acquire(db)
+	defer release()
 	return db.Transaction(func(tx *gorm.DB) error {
 		first, err := Claim(tx, key, business)
 		if err != nil || !first {
@@ -35,6 +40,31 @@ func Once(db *gorm.DB, key, business string, fn func(tx *gorm.DB) error) error {
 		}
 		return fn(tx)
 	})
+}
+
+var (
+	slotsMu sync.Mutex
+	slots   = map[*sql.DB]chan struct{}{}
+)
+
+func acquire(db *gorm.DB) func() {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return func() {}
+	}
+	limit := sqlDB.Stats().MaxOpenConnections
+	if limit == 0 {
+		return func() {}
+	}
+	slotsMu.Lock()
+	ch, ok := slots[sqlDB]
+	if !ok {
+		ch = make(chan struct{}, max(1, limit/2))
+		slots[sqlDB] = ch
+	}
+	slotsMu.Unlock()
+	ch <- struct{}{}
+	return func() { <-ch }
 }
 
 // EventKey derives a stable key from an event header, for events that carry no id of their own.
